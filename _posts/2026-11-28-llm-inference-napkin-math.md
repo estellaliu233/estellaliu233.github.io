@@ -4,6 +4,9 @@ date: 2026-11-28 08:00:00 -0800
 categories: [LLM Serving, Napkin Math]
 tags: [ml-systems, serving, kv-cache, roofline, moe, mla, parallelism, offloading, speculative-decoding]
 description: Back-of-the-envelope formulas for LLM inference, covering model weights, KV cache per token, KV capacity and effective capacity, prefill and decode roofline, parallelism communication (TP, PP, EP), PD disaggregation and KV transfer, KV offloading, weight offloading and speculative decoding. Each section gives the formula, a worked example and the tradeoff point.
+image:
+  path: /assets/img/posts/llm-inference-napkin-math.png
+  alt: "LLM inference napkin math cheat sheet: five basics (how big, how long, compute per token, communication, KV per token), the tradeoff points they produce, and key H100 and model numbers"
 ---
 
 > The unit conversions used throughout (KB vs KiB, bits vs bytes, FLOP vs FLOP/s, FLOP vs MAC) are collected in [Appendix A](#appendix-a-units).
