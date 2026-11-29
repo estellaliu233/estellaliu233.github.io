@@ -1054,3 +1054,58 @@ Some profilers (`thop`, `ptflops`) report MACs under the name "FLOPs" — half t
 - TFLOP ÷ TFLOPS = s: 70 TFLOP / 989 TFLOPS ≈ 71 ms.
 - 1B params = 2 GB (BF16) = 1 GB (FP8) = 0.5 GB (INT4, before scales).
 - 2¹⁰ ≈ 10³, but the error grows with each prefix: GiB vs GB is 7%.
+
+---
+
+## References
+
+### Suggested reading order
+
+1. The Roofline and Inference chapters of *How to Scale Your Model*. Redo the exercises with H100 numbers.
+2. kipply and Baseten, once each.
+3. The LMSYS large-scale EP post. Use its measured numbers to check the DeepSeek-V3 estimates in §3, §4 and §5.3.
+
+### Derivations (read first)
+
+| Source | Why it is useful | Sections |
+|---|---|---|
+| [How to Scale Your Model — Inference](https://jax-ml.github.io/scaling-book/inference) and [Roofline](https://jax-ml.github.io/scaling-book/roofline) | The most systematic treatment, with exercises and answers; examples use TPUs, so swap in H100 numbers | §4, §5 |
+| [kipply — Transformer Inference Arithmetic](https://kipp.ly/transformer-inference-arithmetic/) | The classic introduction: KV, FLOPs, latency model | §1, §2, §4 |
+| [Baseten — A guide to LLM inference and performance](https://baseten.co/blog/llm-transformer-inference-guide) | Uses ops:byte to find the bottleneck, then compares with benchmarks | §4 |
+| [zeux — LLM inference speed of light](https://zeux.io/2024/03/15/llm-inference-sol/) | Derives the theoretical minimum time per decode token from first principles | §4 |
+
+### MoE, EP and MLA
+
+| Source | Why it is useful |
+|---|---|
+| [LMSYS — DeepSeek with PD disaggregation and large-scale EP on 96 H100s](https://lmsys.org/blog/2025-05-05-large-scale-ep/) | Real deployment numbers: 22.3K output tok/s per node at 2K input, 5× pure TP |
+| [LMSYS — Kimi K2 on 128 H200s](https://lmsys.org/blog/2025-07-20-k2-large-scale-ep), [GB200 Part I](https://lmsys.org/blog/2025-06-16-gb200-part-1), [GB200 Part II](https://lmsys.org/blog/2025-09-25-gb200-part-2) | The same recipe on other models and hardware |
+| [Insights into DeepSeek-V3 (ISCA)](https://arxiv.org/pdf/2505.09343) | 70 KB/token MLA KV, node-limited routing, how IB and NVLink bandwidth are provisioned |
+| [Meta — Scaling LLM Inference: TP, CP and EP](https://engineering.fb.com/2025/10/17/ai-research/scaling-llm-inference-innovations-tensor-parallelism-context-parallelism-expert-parallelism/) | Communication patterns and tradeoffs of the three in production |
+
+### Speculative decoding
+
+- [Leviathan et al. — Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192): the expected-tokens and speedup formulas used in §9, and the rejection-sampling proof that the output is lossless.
+- [Chen et al. — Accelerating LLM Decoding with Speculative Sampling](https://arxiv.org/abs/2302.01318): the same idea, developed independently.
+- [EAGLE](https://arxiv.org/abs/2401.15077): a draft head attached to the target model, which raises acceptance.
+
+### Quick references and tools
+
+- [Ray — Numbers every LLM developer should know](https://github.com/ray-project/llm-numbers): rule-of-thumb numbers (A100 era; good for order-of-magnitude intuition).
+- [ApX VRAM calculator](https://apxml.com/tools/vram-calculator): to check hand calculations.
+- [Alibaba Cloud — Qwen2.5-7B KV by hand, checked against vLLM logs](https://developer.aliyun.com/article/1668044) (Chinese): a rare write-up that validates the math against measurements.
+
+I couldn't find a systematic treatment of KV-offload message counts and effective bandwidth (§7), or of whether weight offloading can hide PCIe (§8); those two sections are my own derivations.
+
+### Other sources
+
+- [Eitan Turok — 30 Interview Questions on LLM Inference](https://eitanturok.github.io/blog/2025/llm-inference-interview-questions): a list of interview questions.
+- [Sebastian Raschka — KV cache calculations](https://sebastianraschka.com/llm-architecture-gallery/kv-cache-calculations/): KV sizes across architectures.
+- [gangmuk — Memory bandwidth and latency for KV load](https://gangmuk.github.io/blog/2025/11/21/kv): Llama-3-8B KV and roofline quick reference; HBM vs PCIe vs NVMe.
+- [DeepSeek-V3 Technical Report](https://arxiv.org/pdf/2412.19437): model config, MLA and MoE structure.
+- [DeepSeek-V3 Notes Part 1: MLA](https://latentcall145.github.io/mla/index.html): the MLA absorption derivation.
+- [vLLM — KV Offloading Connector](https://vllm.ai/blog/kv-offloading-connector): TTFT gains from offloading.
+- [arXiv 2601.19910](https://arxiv.org/abs/2601.19910v1): KV offload bottlenecks over PCIe (load vs recompute).
+- [AI Infra Interviews — Napkin Math](https://aiinfrainterviews.com/c/napkin-math) and [formula sheet](https://aiinfrainterviews.com/formulas): practice questions; the free ones are good warm-ups (some need login or payment).
+- [KTransformers](https://github.com/kvcache-ai/ktransformers): MoE experts on CPU, attention on GPU.
+- [FlexGen](https://arxiv.org/abs/2303.06865): scheduling weights, KV and activations across GPU, CPU and disk.
