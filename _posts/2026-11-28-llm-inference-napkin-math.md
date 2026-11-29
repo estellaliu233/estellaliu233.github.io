@@ -2,8 +2,8 @@
 title: "LLM Inference Napkin Math: Formulas, Worked Examples and Tradeoff Points"
 date: 2026-11-28 08:00:00 -0800
 categories: [LLM Serving, Napkin Math]
-tags: [ml-systems, serving, kv-cache, roofline, moe, mla, parallelism, offloading]
-description: Back-of-the-envelope formulas for LLM inference — weights, KV cache, capacity, roofline, TP/PP/EP communication, PD transfer, KV offloading and weight offloading. Each section gives the formula, a worked example, the tradeoff point, and then re-derives the example from the tradeoff point.
+tags: [ml-systems, serving, kv-cache, roofline, moe, mla, parallelism, offloading, speculative-decoding]
+description: Back-of-the-envelope formulas for LLM inference — weights, KV cache, capacity, roofline, TP/PP/EP communication, PD transfer, KV offloading, weight offloading and speculative decoding. Each section gives the formula, a worked example and the tradeoff point.
 ---
 
 Every section follows the same order:
@@ -11,7 +11,6 @@ Every section follows the same order:
 1. **Formula** — what to compute, and what each symbol means.
 2. **Example** — the formula applied step by step, with the hardware and model specs it needs.
 3. **Tradeoff point** — the threshold where the answer flips, and how to read it: which side means "worth it".
-4. **Check** — the same example, answered directly from the tradeoff point. It must give the same result.
 
 Sections 1 and 2 are pure accounting (how many bytes), so they only have a formula and an example.
 
@@ -218,10 +217,6 @@ To get a multiplier M you need  S/U ≥ M − 1
 
 **How to read it:** the gain is capped by S/U, the length of the shared prefix relative to each request's own tokens. The larger S/U, the more prefix caching is worth. With S/U = 3 (long system prompt, short chats) the cap is 4×. With S/U ≪ 1 (short shared prefix, long unique context) the cap is close to 1×, and prefix caching barely helps capacity.
 
-### Check
-
-S/U = 2048 / 2048 = 1, so the multiplier can be at most 1 + 1 = 2. The example got 1.99 (192 vs 97 requests).
-
 ---
 
 ## 4. Prefill and decode roofline
@@ -364,20 +359,6 @@ total ≈ 58 GB  →  58 GB / 3.35 TB/s ≈ 17 ms per step
 - **(b)** When B × ctx exceeds the crossover, reading KV costs more than reading weights. Past that point, KV-side optimizations (GQA, MLA, FP8 KV) save more time than weight quantization does.
 - **(c)** When the global tokens per step reach B*, each expert gets enough tokens to be compute-bound. Below B*, gathering tokens from more GPUs (wide EP) is worth it.
 
-### Check
-
-**(a)** Decode has T = B = 64 < 295 → memory-bound. The example agrees: t_compute (1.2 ms) is an order of magnitude below t_mem (15.0 ms).
-
-**(b)** Llama-8B: (B × ctx)* = 16.06e9 / 131,072 ≈ 122K tokens. At B = 64, ctx = 4K, B × ctx = 262K > 122K, so KV should dominate. The example agrees: 34.4 GB of KV vs 16.06 GB of weights.
-
-**(c)** DeepSeek-V3: B* = 590 / 2 × 256 / 8 ≈ 9.4K tokens per step. With 128 requests per GPU:
-
-| Deployment | Tokens per step | t per expert | ≥ 295? |
-|---|---|---|---|
-| 8 GPUs | 1024 | 32 | No |
-| 16 GPUs | 2048 | 64 | No (matches Example 3) |
-| 96 GPUs | 12,288 | 384 | Yes (12,288 > 9.4K) |
-
 ---
 
 ## 5. Parallelism communication: TP, PP, EP
@@ -477,14 +458,6 @@ weights    = 16 GB / 8 / 3.35 TB/s ≈ 0.6 ms per GPU
 - **(b)** TP lowers latency only when the time it saves, t_1(1 − 1/N), is larger than the communication it adds. The bigger the gap, the more TP is worth. Large models (big t_1), NVLink (small t_comm) and moderate N help. Small models, cross-node links or very large N can make TP slower than one GPU.
 - **(c)** η near 1 means TP costs little throughput. A small η means DP gives much more throughput for the same GPUs, so use TP only if you need the latency or the model doesn't fit.
 
-**Check**
-
-(a) M* = 15 µs × 450 GB/s / 1.75 ≈ 3.9 MB. Decode's 512 KiB < 3.9 MB → latency-bound (2 µs bandwidth term vs 15 µs α). Prefill's 33.5 MB > 3.9 MB → bandwidth-bound (130 µs ≫ 15 µs).
-
-(b) Decode: 4.8 × 7/8 = 4.2 ms > t_comm = 1 ms → TP8 lowers TPOT to 0.6 + 1.0 = 1.6 ms.
-
-(c) Decode: η = 0.6 / 1.6 = 0.375 → 0.375 × 107 ≈ 40 tok/ms. Prefill: η = 9 / 17.3 = 0.52 → 0.52 × 8 ≈ 4.1× speedup. Both match the examples.
-
 ### 5.2 PP
 
 ```
@@ -536,8 +509,6 @@ Bandwidth is not the issue. Stages run one after another, so a token's latency d
 ```
 
 **How to read it:** with m above this number, the bubble stays under x. More stages need proportionally more micro-batches. Each micro-batch gets smaller, which lowers GEMM efficiency, so m can't grow without limit. In serving, continuous batching keeps several batches in flight, which plays the role of m.
-
-**Check:** p = 4, x = 16% → m ≥ 3 × 0.84 / 0.16 ≈ 15.8 → m = 16, the same as Example 1.
 
 ### 5.3 EP
 
@@ -602,12 +573,6 @@ Step 4, two-micro-batch overlap: split 128 tokens into 2 × 64;
 
 - **(a)** naive / dedup is how much IB traffic deduplication saves. The larger k is relative to n, the more copies collapse into one, and the more deduplication is worth. With n = 2, k = 8 it is ~4×. With many nodes and few hits per node, the two are close.
 - **(b)** If t_comm < t_compute, overlap hides communication completely. If t_comm > t_compute, the excess shows up in TPOT, and you need fewer bytes (FP8 dispatch, node-limited routing) or more bandwidth.
-
-**Check**
-
-(a) n = 2, k = 8: naive = 8 × 1/2 = 4 copies; dedup = 1 × (1 − 0.5⁸) ≈ 1 copy. Ratio ≈ 4 → 12.8 ms / 4 ≈ 3.2 ms, as in Step 3.
-
-(b) 3.2 ms < 17 ms → hidden, as in Step 4.
 
 ### 5.4 Summary
 
@@ -690,16 +655,6 @@ Both KV size and linear compute grow linearly with prompt length, so prompt leng
 Attention is ignored, so ρ is slightly overestimated (conservative).
 
 **How to read it:** the smaller ρ, the cheaper PD disaggregation is. ρ < 1 means each layer's KV is sent faster than the next layer is computed, so layer-wise transfer hides almost all of it. ρ > 1 means the NIC can't keep up, and the transfer shows up in TTFT: add NICs (divide ρ by their count) or shrink the KV (FP8, MLA). Because ρ ∝ KV_bytes_per_token / N_active, small models with fat KV have the largest ρ.
-
-### Check
-
-```
-Llama-8B, 1 GPU:     131,072 × 593e12 / (2 × 8.03e9 × 50e9) ≈ 9.7%
-DeepSeek, 16 GPUs:   70,272 × 7.9e15 / (2 × 37e9 × 50e9)    ≈ 15%
-DeepSeek, 8 NICs:    15% / 8                                 ≈ 1.9%
-```
-
-These match the example (9% with attention included, 15%, 2%). Since ρ = 15% < 1, layer-wise transfer hides it: per layer, 288 MB / 61 / 50 GB/s ≈ 94 µs to send vs 38 ms / 61 ≈ 0.62 ms to compute (94 / 620 ≈ 15%), leaving only ~0.1 ms exposed.
 
 ---
 
@@ -807,38 +762,6 @@ load > compute     → GPU waits (0.67 − 0.38) × 32 ≈ 9 ms
 - **(b)** If your effective load bandwidth is above BW*, caching and loading beats recomputing, and the bigger BW_eff / BW*, the bigger the win. Below BW*, just recompute. BW* is low for models with small KV and heavy compute (e.g. MLA), so offloading pays off most there.
 - **(c)** If the suffix has at least T* tokens, each layer's compute covers the next layer's load and loading is free. Short suffixes after long prefixes (multi-turn chat, agents) are the hardest case: start loading earlier, e.g. while the request waits in the queue.
 
-### Check
-
-(a) M½ = 5 µs × 50 GB/s = 250 KB.
-
-```
-32 KiB:   32,768 / (32,768 + 250,000)   = 11.6% → 5.8 GB/s
-512 KiB:  524,288 / (524,288 + 250,000) = 67.7% → 34 GB/s
-```
-
-Same as Layouts 1 and 2.
-
-(b) FLOP_per_token = 149 TFLOP / 8192 ≈ 18.2 GFLOP.
-
-```
-BW* = 131,072 × 593e12 / 18.2e9 ≈ 4.3 GB/s
-Layout 1:  5.8 / 4.3 ≈ 1.4× faster than recompute
-SSD:       7 / 4.3   ≈ 1.6×
-Ideal:     50 / 4.3  ≈ 12×
-```
-
-Same as Example 2.
-
-(c)
-
-```
-T* = 0.67 ms × 593e12 / (2 × 218e6) ≈ 0.67e-3 × 1.36e6 ≈ 910 tokens
-T = 512 < 910 → not hidden
-exposed = 21.5 ms × (1 − 512 / 910) ≈ 9.4 ms
-```
-
-Same as Example 3. A suffix longer than ~900 tokens would hide the load completely.
-
 ---
 
 ## 8. Weight offloading
@@ -935,31 +858,132 @@ prefill:  T = total prompt tokens in the batch; its KV is only T × KV_bytes_per
 
 **How to read it:** if each step processes at least T* tokens, the GPU is compute-bound and the copy is hidden, so offloading costs nothing extra. Below T*, PCIe sets the step time: adding tokens is free until you reach T*, and throughput ≈ T / t_load. Decode pays ctx tokens of KV for every token of T, so it almost never reaches T*; prefill pays one, so it reaches T* easily.
 
-### Check
+So weight offloading barely hurts prefill and makes online decode unusable. To free memory for KV, quantize the weights (INT8 on A100), quantize the KV cache, add a GPU, or offload KV (§7) instead.
 
-f = 31.2 / 65.5 ≈ 0.48:
+---
 
-```
-T* = 312e12 × 0.6 × 2 × 0.48 / (2 × 25e9) ≈ 3.6K tokens per step
-```
+## 9. Speculative decoding
 
-**Decode, B = 75 < 3.6K → PCIe-bound**
+A small **draft** model guesses γ tokens one by one. The large **target** model then checks all γ guesses in **one** forward pass. Guesses are kept up to the first wrong one; at that position the target's own token is used instead. If all γ are right, the same pass also yields token γ+1. So one round produces between 1 and γ+1 tokens.
 
-```
-t_compute = 2 × 75 × 32.8e9 / (312e12 × 0.6) ≈ 26 ms
-t_step    = max(1.25 s, 26 ms) = 1.25 s → 75 / 1.25 s ≈ 60 tok/s
-```
+The output is lossless: every kept token is one the target would have produced (exactly, under greedy decoding; in distribution, under sampling with rejection sampling). The draft only changes speed.
 
-Same as the example (58 tok/s; the example also added the HBM reads serially, 1.28 s). Reaching T* would need 3.6K × 2048 × 256 KiB ≈ 1.9 TB of KV space, against 40 GB available.
-
-**Prefill, two 2K prompts, T = 4096 > 3.6K → compute-bound**
+### Formula
 
 ```
-t_compute = 2 × 4096 × 32.8e9 / (312e12 × 0.6) ≈ 1.43 s > t_load = 1.25 s → load is hidden
-KV for the batch = 4096 × 256 KiB ≈ 1 GB, which fits easily
+Expected tokens per round:  E = 1 + α + α² + … + α^γ = (1 − α^(γ+1)) / (1 − α)
+Time per round:             γ × t_draft + t_target = (γ × c + 1) × t_target
+Speedup:                    S = E / (γ × c + 1)
+TPOT with speculation:      TPOT_spec = t_target × (γ × c + 1) / E = t_target / S
 ```
 
-Weight offloading barely hurts prefill and makes online decode unusable. To free memory for KV, quantize the weights (INT8 on A100), quantize the KV cache, add a GPU, or offload KV (§7) instead.
+| Symbol | Meaning |
+|---|---|
+| γ | tokens the draft guesses per round |
+| α | probability each guess is accepted (assumed independent and equal across positions) |
+| E | tokens kept per round on average: the accepted guesses plus the 1 token the target always adds |
+| t_target | one decode step of the target model |
+| t_draft | one decode step of the draft model |
+| c | t_draft / t_target, how cheap the draft is |
+| γ × c + 1 | the draft runs γ steps in sequence, then the target verifies once. Verifying γ+1 tokens costs about one decode step because decode is memory-bound: the extra tokens reuse the same weight read |
+
+Where E comes from: token 1 always comes out (an accepted guess or the target's correction). Token 2 needs guess 1 right: probability α. Token 3 needs guesses 1 and 2 right: α². And so on up to token γ+1: α^γ. E is the sum. For γ = 2:
+
+| Outcome | Probability | Tokens kept |
+|---|---|---|
+| guess 1 wrong | 1 − α | 1 |
+| guess 1 right, guess 2 wrong | α(1 − α) | 2 |
+| both right | α² | 3 |
+
+```
+E = (1 − α) + 2α(1 − α) + 3α² = 1 + α + α²
+```
+
+### Example: Llama-3.1-70B target, Llama-3.2-1B draft, H100
+
+Hardware: H100 SXM, HBM 3.35 TB/s, BF16 989 TFLOPS. Target: Llama-3.1-70B BF16 (141 GB), TP4. Draft: Llama-3.2-1B BF16 (1.24B params, 2.5 GB), one GPU. Batch = 1; step time = time to read the weights (KV, compute and communication are small at batch 1 and short context).
+
+**Step 1: one step of each model**
+
+```
+t_target = 141 GB / 4 / 3.35 TB/s ≈ 10.5 ms       (each of 4 GPUs reads its quarter)
+t_draft  = 2.5 GB / 3.35 TB/s ≈ 0.74 ms → ~1 ms   (small kernels: launch overhead, low bandwidth use)
+c        = 1 / 10.5 ≈ 0.095
+```
+
+c is 9.5%, not the 1.8% parameter ratio (1.24 / 70.6): the target is split over 4 GPUs and the draft pays fixed overheads. Estimate c from step times, not parameter counts.
+
+**Step 2: α = 0.8, γ = 4**
+
+```
+E    = (1 − 0.8⁵) / 0.2 = 1 + 0.8 + 0.64 + 0.512 + 0.41 ≈ 3.36 tokens per round
+time = 4 × 0.095 + 1 = 1.38 target steps ≈ 14.5 ms per round
+S    = 3.36 / 1.38 ≈ 2.4×
+TPOT = 14.5 ms / 3.36 ≈ 4.3 ms   (was 10.5 ms)
+```
+
+Each round is slower than one plain step (14.5 vs 10.5 ms) but yields 3.36 tokens. Of the 4 guesses, E − 1 = 2.36 are accepted on average; the rest are thrown away, and that waste is already inside E.
+
+**Step 3: choosing γ**
+
+| γ | E | Time per round | Speedup |
+|---|---|---|---|
+| 2 | (1 − 0.8³) / 0.2 = 2.44 | 1.19 | 2.05× |
+| 4 | 3.36 | 1.38 | 2.43× |
+| 6 | (1 − 0.8⁷) / 0.2 = 3.95 | 1.57 | 2.52× |
+| 8 | (1 − 0.8⁹) / 0.2 = 4.33 | 1.76 | 2.46× |
+
+Each extra guess adds α^(γ+1) to E (it only counts if all earlier guesses were right), but always adds c to the time. The gain shrinks while the cost doesn't, so there is an optimum, here around γ = 6. The curve is flat near the top, and larger γ wastes more verification compute:
+
+| γ | Verified per round | Kept (E) | Wasted |
+|---|---|---|---|
+| 4 | 5 | 3.36 | 33% |
+| 6 | 7 | 3.95 | 44% |
+| 8 | 9 | 4.33 | 52% |
+
+**Step 4: larger batches**
+
+The target verifies B × (γ + 1) tokens per round:
+
+- B × (γ + 1) ≤ 295 (H100's BF16 ridge point, a hardware property): still memory-bound, so verification costs about one step.
+- B × (γ + 1) > 295: compute-bound, so verification time grows with the token count.
+
+Step time of the target for n tokens, ignoring KV:
+
+```
+t(n) = max(10.5 ms, n × 35.7 µs)        35.7 µs = 2 × 70.6e9 / (4 × 989e12), one token's compute on TP4
+without speculation:  t(B) per step, 1 token per request
+with speculation:     4 × 1 ms + t(5B) per round, E tokens per request
+S = E × t(B) / (4 ms + t(5B))
+```
+
+| B | Verified tokens 5B | t(5B) | t(B) | Speedup |
+|---|---|---|---|---|
+| 1 | 5 | 10.5 ms | 10.5 ms | 3.36 × 10.5 / 14.5 ≈ 2.43× |
+| 32 | 160 | 10.5 ms | 10.5 ms | 2.43× |
+| 64 | 320 | 11.4 ms | 10.5 ms | 3.36 × 10.5 / 15.4 ≈ 2.29× |
+| 128 | 640 | 22.8 ms | 10.5 ms | 3.36 × 10.5 / 26.8 ≈ 1.32× |
+| 256 | 1280 | 45.7 ms | 10.5 ms | 3.36 × 10.5 / 49.7 ≈ 0.71× (slower) |
+
+At very large B both sides are compute-bound and S → E / (γ + 1) = 3.36 / 5 ≈ 0.67: the wasted verification turns directly into time.
+
+### Tradeoff points
+
+```
+(a) Worth it at all:       S > 1  ⇔  α + α² + … + α^γ > γ × c        (γ = 1: α > c)
+(b) Verification is free:  B ≤ B* = 295 / (γ + 1)
+(c) One more guess helps:  α^(γ+1) > c × S(γ)
+```
+
+How (a) is derived: S > 1 ⇔ E > γc + 1. Expand E = 1 + α + … + α^γ and cancel the 1 on both sides. The left side is the extra tokens the draft earns per round; the right side is the draft's time per round, in target steps.
+
+How (c) is derived: going from γ to γ+1 adds α^(γ+1) to E and c to the time. S increases iff (E + α^(γ+1)) / (γc + 1 + c) > E / (γc + 1), which rearranges to α^(γ+1) > c × E / (γc + 1) = c × S(γ).
+
+**How to read them:**
+
+- **(a)** Speculation pays off only when α is above the threshold α*, and the further above, the bigger the speedup. A cheaper draft (smaller c) lowers α*. This is why drafts should "think like" the target: the same model family, distilled, or heads attached to the target itself (EAGLE, MTP).
+- **(b)** With B ≤ B*, the extra verified tokens are free, and speculation helps the most. Above B*, every wasted guess costs compute; at high load speculation can make things slower, so reduce γ or turn it off. Speculation is a low-concurrency, latency-first tool.
+- **(c)** Keep adding guesses while the next guess's expected gain α^(γ+1) beats what the same time c would earn at the current speed. Higher α or cheaper draft → larger optimal γ. In practice pick the smallest γ near the flat top (e.g. 4 instead of 6), and adjust γ to the measured acceptance rate, since α varies by task: at α = 0.5, γ = 2 gives 1.47× while γ = 6 gives only 1.26×.
 
 ---
 
