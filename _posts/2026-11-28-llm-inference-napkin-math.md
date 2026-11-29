@@ -3,22 +3,20 @@ title: "LLM Inference Napkin Math: Formulas, Worked Examples and Tradeoff Points
 date: 2026-11-28 08:00:00 -0800
 categories: [LLM Serving, Napkin Math]
 tags: [ml-systems, serving, kv-cache, roofline, moe, mla, parallelism, offloading, speculative-decoding]
-description: Back-of-the-envelope formulas for LLM inference — weights, KV cache, capacity, roofline, TP/PP/EP communication, PD transfer, KV offloading, weight offloading and speculative decoding. Each section gives the formula, a worked example and the tradeoff point.
+description: Back-of-the-envelope formulas for LLM inference, covering model weights, KV cache per token, KV capacity and effective capacity, prefill and decode roofline, parallelism communication (TP, PP, EP), PD disaggregation and KV transfer, KV offloading, weight offloading and speculative decoding. Each section gives the formula, a worked example and the tradeoff point.
 ---
 
-Every section follows the same order:
-
-1. **Formula** — what to compute, and what each symbol means.
-2. **Example** — the formula applied step by step, with the hardware and model specs it needs.
-3. **Tradeoff point** — the threshold where the answer flips, and how to read it: which side means "worth it".
-
-Sections 1 and 2 are pure accounting (how many bytes), so they only have a formula and an example.
-
-Units: GB = 10⁹ B, GiB = 2³⁰ B, FLOP = an amount, FLOP/s = a rate. See [Appendix A](#appendix-a-units).
-
----
+> The unit conversions used throughout (KB vs KiB, bits vs bytes, FLOP vs FLOP/s, FLOP vs MAC) are collected in [Appendix A](#appendix-a-units).
+{: .prompt-info }
 
 ## 1. Model weights
+
+**Why it matters:** weights are the first thing that must fit, and whatever they leave over is all the room you have for KV. In decode, the time to read them once is also the floor on every step.
+
+**When you use it:**
+- Picking how many GPUs and which TP degree a model needs
+- Deciding whether to quantize (BF16 → FP8 / INT4) and what you gain
+- Explaining an OOM, or checking a vendor's "fits on one GPU" claim
 
 ### Formula
 
@@ -96,21 +94,16 @@ Total                                   ≈ 39.7 GB
 
 On 80 GB GPUs, 141 GB of BF16 weights fit on 2 GPUs (70.55 GB each), but that leaves ~4.5 GB per GPU for KV and workspace. In practice it needs TP4.
 
-### Example: DeepSeek-V3, total vs active parameters
-
-Model: 61 layers (first 3 dense, 58 MoE), d = 7168, 256 routed + 1 shared expert per MoE layer, each expert 3 × 7168 × 2048 ≈ 44M, top-8 routing.
-
-| Part | Calculation | Params |
-|---|---|---|
-| Experts | 58 layers × 257 experts × 44M | 656.5B |
-| MLA attention | 187.1M per layer × 61 layers | 11.4B |
-| Dense FFN (first 3 layers) + embedding + LM head | | 3.0B |
-| **Total** | | **671B** |
-| **Active per token** | attention + dense + 9 experts per MoE layer (8 routed + 1 shared) + LM head | **~37B** |
-
 ---
 
 ## 2. KV cache per token
+
+**Why it matters:** KV is the memory that grows with every token of every request. Its size per token sets how many requests fit, how many bytes each decode step reads, and how much data PD transfer or offloading has to move.
+
+**When you use it:**
+- Comparing architectures (MHA vs GQA vs MLA) or KV precisions (BF16 vs FP8)
+- Checking whether a long context fits at all
+- Choosing a TP degree without replicating KV
 
 ### Formula
 
@@ -140,15 +133,21 @@ Models: Llama-3.1-8B (32 layers, kv = 8, h = 32, hd = 128); DeepSeek-V3 (61 laye
 
 ```
 Llama-3.1-8B (GQA): 2 × 32 × 8 × 128 × 2 B   = 131,072 B = 128 KiB
-  same model as MHA: 2 × 32 × 32 × 128 × 2 B = 524,288 B (4×)
 DeepSeek-V3 (MLA):  61 × (512 + 64) × 2 B    = 70,272 B
 ```
 
-Under tensor parallelism, KV is split by head, so each GPU stores `KV_bytes_per_token / min(TP, kv)`. Llama-8B at TP8 stores 16,384 B per token per GPU, and TP16 stores the same 16,384 B because each KV head is copied twice. MLA has no head dimension in its cache, so every TP rank stores the full 70,272 B.
+Under tensor parallelism, KV is split by head, so each GPU stores `KV_bytes_per_token / min(TP, kv)`. Llama-8B at TP8 stores 16,384 B per token per GPU(131,072 B/8), and TP16 stores the same 16,384 B because each KV head is copied twice. MLA has no head dimension in its cache, so every TP rank stores the full 70,272 B.
 
 ---
 
 ## 3. KV capacity and effective capacity
+
+**Why it matters:** concurrency is what turns a GPU into throughput. Capacity tells you how many requests one GPU (or one deployment) can hold at once, and therefore its throughput and cost per token.
+
+**When you use it:**
+- Setting engine limits such as memory fraction and max concurrent sequences
+- Diagnosing queueing or preemption under long contexts
+- Deciding whether prefix caching or a different parallel layout (e.g. DP attention for MLA) is worth it
 
 ### Formula
 
@@ -163,7 +162,7 @@ Prefix sharing:
 ```
 without sharing:  N = max_tokens / (S + U)
 with sharing:     N = (max_tokens − S) / U
-multiplier        = (S + U) / (S/N + U)
+multiplier        = (S + U) / (S/N + U)  -> how many more requests prefix sharing can fit
 ```
 
 | Symbol | Meaning |
@@ -211,15 +210,19 @@ DP attention gives ~7× the capacity of TP16 because each GPU stores different r
 ### Tradeoff point: how much prefix sharing can give
 
 ```
-As N → ∞:  multiplier → (S + U) / U = 1 + S/U
-To get a multiplier M you need  S/U ≥ M − 1
+multiplier = (S + U) / (S/N + U) → approaches 1 + S/U as more requests share the prefix(N → ∞).
 ```
-
-**How to read it:** the gain is capped by S/U, the length of the shared prefix relative to each request's own tokens. The larger S/U, the more prefix caching is worth. With S/U = 3 (long system prompt, short chats) the cap is 4×. With S/U ≪ 1 (short shared prefix, long unique context) the cap is close to 1×, and prefix caching barely helps capacity.
 
 ---
 
 ## 4. Prefill and decode roofline
+
+**Why it matters:** it tells you whether a step is limited by memory bandwidth or by compute, and gives the lowest possible TTFT and TPOT. 
+
+**When you use it:**
+- Estimating TPOT, TTFT and throughput before running anything
+- Choosing a batch size, or checking whether a bigger batch is still nearly free
+- Judging whether an optimization (quantization, batching, a new kernel) attacks the actual bottleneck
 
 ### Formula
 
@@ -350,6 +353,8 @@ total ≈ 58 GB  →  58 GB / 3.35 TB/s ≈ 17 ms per step
 
 | Symbol | Meaning |
 |---|---|
+| R | ridge point = peak_FLOPS / HBM_BW: FLOPs the GPU can do per byte it reads from HBM. Below R a kernel is memory-bound, above it compute-bound. Depends only on the hardware and precision: H100 BF16 989 / 3.35 ≈ 295 FLOP/B |
+| R_FP8 | the ridge point at FP8: 1979 / 3.35 ≈ 590 FLOP/B (DeepSeek-V3's experts are FP8) |
 | T | tokens sharing one read of a weight matrix (decode: B; prefill: s) |
 | bytes | bytes per weight; with BF16 (2) and FP8 (1, but R doubles) both give T* ≈ 295 on H100 |
 
@@ -362,6 +367,13 @@ total ≈ 58 GB  →  58 GB / 3.35 TB/s ≈ 17 ms per step
 ---
 
 ## 5. Parallelism communication: TP, PP, EP
+
+**Why it matters:** splitting a model across GPUs adds communication, and that communication can eat most of the speedup. These formulas tell you how much time each layout spends talking instead of computing.
+
+**When you use it:**
+- Choosing among TP, PP, EP and DP for a model and cluster
+- Deciding whether TP will actually lower latency, or just cost throughput
+- Explaining why a multi-GPU or multi-node deployment scales worse than expected
 
 ### Formula
 
@@ -587,6 +599,13 @@ Step 4, two-micro-batch overlap: split 128 tokens into 2 × 64;
 
 ## 6. PD disaggregation: KV transfer
 
+**Why it matters:** running prefill and decode on separate GPUs adds one step: shipping the prompt's KV from one to the other. That transfer lands on TTFT, so you need to know whether it is negligible or a bottleneck.
+
+**When you use it:**
+- Deciding whether PD disaggregation is worth it for a model
+- Provisioning NICs between prefill and decode nodes
+- Checking whether layer-wise transfer can hide the cost
+
 ### Formula
 
 ```
@@ -659,6 +678,13 @@ Attention is ignored, so ρ is slightly overestimated (conservative).
 ---
 
 ## 7. KV offloading: speed and message count
+
+**Why it matters:** moving KV to CPU memory or SSD extends the cache far beyond HBM, but a naive copy can be so slow that recomputing would have been faster. The math tells you which layout and which tier actually pay off.
+
+**When you use it:**
+- Designing prefix caching for multi-turn chat and agents (e.g. LMCache, HiCache)
+- Choosing page/chunk sizes and copy layouts
+- Deciding load vs recompute, and whether prefetch can hide the load
 
 ### Formula
 
@@ -766,6 +792,13 @@ load > compute     → GPU waits (0.67 − 0.38) × 32 ≈ 9 ms
 
 ## 8. Weight offloading
 
+**Why it matters:** offloading weights is the obvious answer when a model doesn't fit, or when you want more room for KV. The math shows when it is free and when it makes every step many times slower.
+
+**When you use it:**
+- Running a model larger than GPU memory (single GPU, offline jobs)
+- Evaluating "offload some layers to free KV space" ideas
+- Comparing offloading against quantization or adding a GPU
+
 Weights live in CPU memory and are copied to the GPU layer by layer every step (FlexGen, DeepSpeed ZeRO-Inference, Accelerate `device_map`). The data still lands in HBM, but the slowest link, PCIe, sets the pace.
 
 ### Formula
@@ -863,6 +896,13 @@ So weight offloading barely hurts prefill and makes online decode unusable. To f
 ---
 
 ## 9. Speculative decoding
+
+**Why it matters:** decode emits one token per step per request, and at small batch most of the GPU sits idle. Speculative decoding is the main way to turn that idle compute into lower latency for a single request, without changing the output.
+
+**When you use it:**
+- Low-concurrency, latency-sensitive serving (chat, coding assistants)
+- Choosing a draft model and how many tokens to guess
+- Deciding when to turn it off as load grows
 
 A small **draft** model guesses γ tokens one by one. The large **target** model then checks all γ guesses in **one** forward pass. Guesses are kept up to the first wrong one; at that position the target's own token is used instead. If all γ are right, the same pass also yields token γ+1. So one round produces between 1 and γ+1 tokens.
 
